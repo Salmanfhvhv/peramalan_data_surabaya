@@ -1,0 +1,148 @@
+from io import BytesIO
+import numpy as np
+import pandas as pd
+
+NAMA_BULAN = {
+    1: "Januari",
+    2: "Februari",
+    3: "Maret",
+    4: "April",
+    5: "Mei",
+    6: "Juni",
+    7: "Juli",
+    8: "Agustus",
+    9: "September",
+    10: "Oktober",
+    11: "November",
+    12: "Desember",
+}
+
+
+def load_data(file_source, include_forecast_mei: bool = True) -> pd.DataFrame:
+    """Membaca data bulanan mentah (mendukung kolom 'Tanggal' maupun 'Periode')."""
+    if hasattr(file_source, "seek"):
+        file_source.seek(0)
+    excel = pd.ExcelFile(file_source)
+    sheet_target = "Data_Bulanan" if "Data_Bulanan" in excel.sheet_names else excel.sheet_names[0]
+    df = pd.read_excel(excel, sheet_name=sheet_target)
+
+    df.columns = [str(col).strip() for col in df.columns]
+    if "Periode" not in df.columns and "Tanggal" in df.columns:
+        df = df.rename(columns={"Tanggal": "Periode"})
+
+    if "Periode" not in df.columns:
+        raise ValueError("Kolom 'Tanggal' atau 'Periode' tidak ditemukan di file Excel.")
+    if "Total_Penjualan" not in df.columns:
+        raise ValueError("Kolom 'Total_Penjualan' tidak ditemukan di file Excel.")
+
+    df["Periode"] = pd.to_datetime(df["Periode"])
+    df = df.sort_values("Periode").reset_index(drop=True)
+    df["Tahun"] = df["Periode"].dt.year
+    df["Bulan"] = df["Periode"].dt.month
+    df["Nama_Bulan"] = df["Bulan"].map(NAMA_BULAN)
+
+    if not include_forecast_mei:
+        # Mei 2026 di sheet Catatan merupakan angka prakiraan BI (*)
+        df = df[df["Periode"] < "2026-05-01"].reset_index(drop=True)
+    return df
+
+
+def hitung_dekomposisi(df: pd.DataFrame, horizon: int = 6):
+    """Menghitung dekomposisi multiplikatif klasik (Ratio-to-Moving-Average) dan proyeksi."""
+    if len(df) < 13:
+        raise ValueError("Data minimal harus memiliki 13 bulan untuk menghitung CMA 12-bulan.")
+
+    data = df.copy()
+    y = data["Total_Penjualan"]
+
+    # 1. Tren Linear (CMAT = a + b*X)
+    data["X"] = np.arange(len(data))
+    b, a = np.polyfit(data["X"], y, 1)
+    data["CMAT"] = a + b * data["X"]
+
+    # 2. Centered Moving Average 12-bulan (MA & CMA)
+    data["MA"] = y.rolling(12).mean().shift(-6)
+    data["CMA"] = (data["MA"] + data["MA"].shift(1)) / 2
+
+    # 3. Cyclical Factor (CF = CMA / CMAT)
+    data["CF"] = data["CMA"] / data["CMAT"]
+
+    # 4. Seasonal Index (SI) dengan Ratio-to-CMA ternormalisasi (total 12 bulan = 12)
+    data["Rasio_SI"] = y / data["CMA"]
+    si_tabel = (
+        data.groupby("Bulan", as_index=False)["Rasio_SI"]
+        .mean()
+        .rename(columns={"Rasio_SI": "Rata2_Rasio"})
+    )
+    if si_tabel["Rata2_Rasio"].isna().any() or len(si_tabel) < 12:
+        raise ValueError("Data belum cukup untuk membentuk indeks musiman 12 bulan penuh.")
+
+    si_tabel["Rasio"] = si_tabel["Rata2_Rasio"] / si_tabel["Rata2_Rasio"].sum()
+    si_tabel["SI"] = si_tabel["Rasio"] * 12
+    si_tabel["Nama_Bulan"] = si_tabel["Bulan"].map(NAMA_BULAN)
+
+    si_map = si_tabel.set_index("Bulan")["SI"]
+    data["SI"] = data["Bulan"].map(si_map)
+
+    # 5. Forecast historis (CMAT * CF * SI) dan metrik error
+    data["Forecast"] = data["CMAT"] * data["CF"] * data["SI"]
+    data["Error"] = data["Total_Penjualan"] - data["Forecast"]
+    data["Abs_Error"] = data["Error"].abs()
+    data["APE_%"] = (data["Abs_Error"] / data["Total_Penjualan"]) * 100
+
+    valid = data.dropna(subset=["Forecast"])
+    metrics = {
+        "a": float(a),
+        "b": float(b),
+        "jumlah_data": int(len(data)),
+        "jumlah_valid_cma": int(len(valid)),
+        "MAD": float(valid["Abs_Error"].mean()),
+        "RMSE": float(np.sqrt((valid["Error"] ** 2).mean())),
+        "MAPE": float(valid["APE_%"].mean()),
+    }
+
+    # 6. Proyeksi ke depan (asumsi CF = 1 -> Forecast = CMAT * SI)
+    last_date = data["Periode"].max()
+    last_x = int(data["X"].iloc[-1])
+    future_dates = pd.date_range(
+        start=last_date + pd.DateOffset(months=1), periods=horizon, freq="MS"
+    )
+    future_x = np.arange(last_x + 1, last_x + 1 + horizon)
+    future_df = pd.DataFrame(
+        {
+            "Periode": future_dates,
+            "Tahun": future_dates.year,
+            "Bulan": future_dates.month,
+            "Nama_Bulan": future_dates.month.map(NAMA_BULAN),
+            "X": future_x,
+        }
+    )
+    future_df["CMAT"] = a + b * future_df["X"]
+    future_df["SI"] = future_df["Bulan"].map(si_map)
+    future_df["Proyeksi"] = future_df["CMAT"] * future_df["SI"]
+
+    return data, si_tabel, future_df, metrics
+
+
+def export_excel_bytes(hasil: pd.DataFrame, si_tabel: pd.DataFrame, future_df: pd.DataFrame, metrics: dict) -> bytes:
+    """Mengekspor hasil dekomposisi lengkap ke file Excel (.xlsx) dalam memori."""
+    output = BytesIO()
+    metrik_df = pd.DataFrame(
+        [
+            {"Metrik": "Intercept (a)", "Nilai": metrics["a"]},
+            {"Metrik": "Slope (b)", "Nilai": metrics["b"]},
+            {"Metrik": "Jumlah Bulan Data", "Nilai": metrics["jumlah_data"]},
+            {"Metrik": "Jumlah Bulan Fitted (CMA)", "Nilai": metrics["jumlah_valid_cma"]},
+            {"Metrik": "MAPE (%)", "Nilai": metrics["MAPE"]},
+            {"Metrik": "MAD", "Nilai": metrics["MAD"]},
+            {"Metrik": "RMSE", "Nilai": metrics["RMSE"]},
+        ]
+    )
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        hasil.to_excel(writer, sheet_name="Perhitungan", index=False)
+        si_tabel[["Bulan", "Nama_Bulan", "Rata2_Rasio", "Rasio", "SI"]].to_excel(
+            writer, sheet_name="Indeks_Musiman", index=False
+        )
+        future_df.to_excel(writer, sheet_name="Proyeksi", index=False)
+        metrik_df.to_excel(writer, sheet_name="Ringkasan_Metrik", index=False)
+    return output.getvalue()
