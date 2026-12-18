@@ -5,6 +5,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from forecasting import (
+    NAMA_BULAN,
     buat_baris_data,
     export_excel_bytes,
     hitung_dekomposisi,
@@ -28,7 +29,7 @@ st.sidebar.header("Tambah Dataset")
 uploaded_dataset = st.sidebar.file_uploader(
     "Upload Dataset Baru (.xlsx / .csv)",
     type=["xlsx", "csv"],
-    help="Dataset baru harus memiliki kolom Tanggal/Periode dan Total_Penjualan (minimal 24 bulan agar seluruh 12 indeks musiman terbentuk).",
+    help="Dataset baru harus memiliki kolom Tahun, Bulan, dan Total_Penjualan (minimal 24 bulan agar seluruh 12 indeks musiman terbentuk).",
 )
 
 if uploaded_dataset is not None:
@@ -92,26 +93,38 @@ except Exception as exc:
 # Form Input Data Baru (Per Kolom)
 st.subheader("Tambah Data Baru (Per Kolom)")
 st.caption(
-    "Masukkan 1 data baru per kolom. Data akan ditempatkan di baris paling bawah "
-    "lalu sistem menghitung ulang dekomposisi & forecast secara otomatis. "
-    "(Kolom Tahun dan Bulan otomatis diambil dari Tanggal)."
+    "Masukkan 1 data baru per kolom (Tahun, Bulan, Wilayah, Total_Penjualan). "
+    "Data akan ditempatkan di baris paling bawah lalu sistem menghitung ulang dekomposisi & forecast secara otomatis."
 )
 
 if "last_added_msg" in st.session_state:
     st.success(st.session_state.pop("last_added_msg"))
 
-default_next_date = (df_sistem["Periode"].max() + pd.DateOffset(months=1)).date()
+next_periode = df_sistem["Periode"].max() + pd.DateOffset(months=1)
+default_next_year = int(next_periode.year)
+default_next_month = int(next_periode.month)
 default_wilayah = str(df_sistem["Wilayah"].iloc[-1]) if "Wilayah" in df_sistem.columns else "Surabaya"
 default_penjualan = float(df_sistem["Total_Penjualan"].iloc[-1])
 form_suffix = f"{dataset_id}_{jml_tambahan}_{apply_mei_filter}"
 
 with st.form("form_tambah_data"):
-    col_tgl, col_wil, col_jual, col_btn = st.columns([2, 2, 2, 1.5])
-    with col_tgl:
-        input_tanggal = st.date_input(
-            "Tanggal",
-            value=default_next_date,
-            key=f"tgl_{form_suffix}",
+    col_thn, col_bln, col_wil, col_jual, col_btn = st.columns([1.3, 1.8, 1.8, 1.8, 1.5])
+    with col_thn:
+        input_tahun = st.number_input(
+            "Tahun",
+            min_value=1900,
+            max_value=2100,
+            value=default_next_year,
+            step=1,
+            key=f"thn_{form_suffix}",
+        )
+    with col_bln:
+        input_bulan = st.selectbox(
+            "Bulan",
+            options=list(range(1, 13)),
+            index=default_next_month - 1,
+            format_func=lambda m: f"{m} - {NAMA_BULAN[m]}",
+            key=f"bln_{form_suffix}",
         )
     with col_wil:
         input_wilayah = st.text_input(
@@ -139,11 +152,11 @@ with st.form("form_tambah_data"):
 
 if submitted:
     try:
-        baris_baru = buat_baris_data(input_tanggal, input_wilayah, input_penjualan)
+        baris_baru = buat_baris_data(input_tahun, input_bulan, input_wilayah, input_penjualan)
         tambah_baris_ke_bawah(df_sistem, baris_baru)
         st.session_state["added_rows"].append(baris_baru)
         st.session_state["last_added_msg"] = (
-            f"Data {baris_baru['Periode'].strftime('%Y-%m')} "
+            f"Data {baris_baru['Nama_Bulan']} {baris_baru['Tahun']} "
             f"({baris_baru['Wilayah']} = {baris_baru['Total_Penjualan']:.1f}) "
             "berhasil ditambahkan di baris paling bawah dan forecast telah dihitung ulang."
         )
@@ -161,7 +174,7 @@ except Exception as exc:
 # KPI Metrics
 c1, c2, c3, c4, c5 = st.columns(5)
 c1.metric("Jumlah Bulan", metrics["jumlah_data"])
-c2.metric("Tren (a / b)", f"{metrics['a']:.2f} / +{metrics['b']:.2f}")
+c2.metric("Tren (a / b)", f"{metrics['a']:.2f} / {metrics['b']:+.2f}")
 c3.metric("MAPE (Fitted)", f"{metrics['MAPE']:.2f}%")
 c4.metric("MAD", f"{metrics['MAD']:.2f}")
 c5.metric("RMSE", f"{metrics['RMSE']:.2f}")
@@ -226,9 +239,8 @@ with col_kiri:
 with col_kanan:
     st.subheader("Hasil Proyeksi Bulan Berikutnya")
     tampil_future = future_df[
-        ["Periode", "Nama_Bulan", "CMAT", "SI", "Proyeksi"]
+        ["Tahun", "Bulan", "Nama_Bulan", "CMAT", "SI", "Proyeksi"]
     ].copy()
-    tampil_future["Periode"] = tampil_future["Periode"].dt.strftime("%Y-%m")
     st.dataframe(tampil_future, use_container_width=True, hide_index=True)
 
     csv = tampil_future.to_csv(index=False).encode("utf-8")
@@ -255,12 +267,10 @@ tab_data, tab_hitung = st.tabs(
 )
 with tab_data:
     tampil_sistem = df_sistem[
-        ["Periode", "Tahun", "Bulan", "Wilayah", "Total_Penjualan"]
-    ].rename(columns={"Periode": "Tanggal"}).copy()
-    tampil_sistem["Tanggal"] = pd.to_datetime(tampil_sistem["Tanggal"]).dt.strftime("%Y-%m-%d")
+        ["Tahun", "Bulan", "Wilayah", "Total_Penjualan"]
+    ].copy()
     st.dataframe(tampil_sistem, use_container_width=True, hide_index=True)
 
 with tab_hitung:
-    tampil_hasil = hasil.copy()
-    tampil_hasil["Periode"] = tampil_hasil["Periode"].dt.strftime("%Y-%m")
+    tampil_hasil = hasil.drop(columns=["Periode"], errors="ignore").copy()
     st.dataframe(tampil_hasil, use_container_width=True, hide_index=True)

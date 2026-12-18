@@ -18,8 +18,19 @@ NAMA_BULAN = {
 }
 
 
+BULAN_KE_ANGKA = {nama.lower(): angka for angka, nama in NAMA_BULAN.items()}
+
+
+def _parse_bulan(series: pd.Series) -> pd.Series:
+    """Mengubah kolom Bulan (angka 1-12 atau nama bulan Indonesia) menjadi angka 1-12."""
+    numeric = pd.to_numeric(series, errors="coerce")
+    mapped = series.astype(str).str.strip().str.lower().map(BULAN_KE_ANGKA)
+    result = numeric.fillna(mapped)
+    return result.where(result.between(1, 12))
+
+
 def load_data(file_source, include_forecast_mei: bool = True, file_name: str | None = None) -> pd.DataFrame:
-    """Membaca data bulanan (.xlsx atau .csv) dan menormalisasi kolom Periode, Tahun, Bulan."""
+    """Membaca data bulanan (.xlsx atau .csv) berbasis Tahun & Bulan (atau fallback Tanggal/Periode)."""
     if hasattr(file_source, "seek"):
         file_source.seek(0)
 
@@ -32,21 +43,33 @@ def load_data(file_source, include_forecast_mei: bool = True, file_name: str | N
         df = pd.read_excel(excel, sheet_name=sheet_target)
 
     df.columns = [str(col).strip() for col in df.columns]
-    if "Periode" not in df.columns and "Tanggal" in df.columns:
-        df = df.rename(columns={"Tanggal": "Periode"})
-
-    if "Periode" not in df.columns:
-        raise ValueError("Kolom 'Tanggal' atau 'Periode' tidak ditemukan di dataset.")
     if "Total_Penjualan" not in df.columns:
         raise ValueError("Kolom 'Total_Penjualan' tidak ditemukan di dataset.")
     if "Wilayah" not in df.columns:
         df["Wilayah"] = "-"
 
-    df["Periode"] = pd.to_datetime(df["Periode"]).dt.to_period("M").dt.to_timestamp()
+    if "Tahun" in df.columns and "Bulan" in df.columns:
+        df["Tahun"] = pd.to_numeric(df["Tahun"], errors="coerce")
+        df["Bulan"] = _parse_bulan(df["Bulan"])
+        df = df.dropna(subset=["Tahun", "Bulan"]).copy()
+        df["Tahun"] = df["Tahun"].astype(int)
+        df["Bulan"] = df["Bulan"].astype(int)
+        df["Periode"] = pd.to_datetime(
+            dict(year=df["Tahun"], month=df["Bulan"], day=1), errors="coerce"
+        )
+    else:
+        if "Periode" not in df.columns and "Tanggal" in df.columns:
+            df = df.rename(columns={"Tanggal": "Periode"})
+        if "Periode" not in df.columns:
+            raise ValueError(
+                "Dataset harus memiliki kolom 'Tahun' dan 'Bulan' (atau 'Tanggal'/'Periode')."
+            )
+        df["Periode"] = pd.to_datetime(df["Periode"], errors="coerce").dt.to_period("M").dt.to_timestamp()
+
     df["Total_Penjualan"] = pd.to_numeric(df["Total_Penjualan"], errors="coerce")
     df = df.dropna(subset=["Periode", "Total_Penjualan"]).sort_values("Periode").reset_index(drop=True)
     if df.empty:
-        raise ValueError("Dataset kosong atau tidak memiliki nilai Tanggal dan Total_Penjualan yang valid.")
+        raise ValueError("Dataset kosong atau tidak memiliki nilai Tahun, Bulan, dan Total_Penjualan yang valid.")
     df["Tahun"] = df["Periode"].dt.year
     df["Bulan"] = df["Periode"].dt.month
     df["Nama_Bulan"] = df["Bulan"].map(NAMA_BULAN)
@@ -57,22 +80,29 @@ def load_data(file_source, include_forecast_mei: bool = True, file_name: str | N
     return df
 
 
-def buat_baris_data(tanggal, wilayah: str, total_penjualan: float) -> dict:
-    """Membuat 1 baris data baru sesuai kolom Data_Bulanan."""
-    tgl = pd.to_datetime(tanggal).to_period("M").to_timestamp()
+def buat_baris_data(tahun: int, bulan: int, wilayah: str, total_penjualan: float) -> dict:
+    """Membuat 1 baris data baru berdasarkan Tahun, Bulan, Wilayah, dan Total_Penjualan."""
+    tahun_int = int(tahun)
+    bulan_int = int(bulan)
+    if not (1900 <= tahun_int <= 2100):
+        raise ValueError("Kolom Tahun harus berada di antara 1900 dan 2100.")
+    if bulan_int not in NAMA_BULAN:
+        raise ValueError("Kolom Bulan harus berada di antara 1 dan 12.")
+
     wilayah_bersih = str(wilayah).strip()
     if not wilayah_bersih:
         raise ValueError("Kolom Wilayah tidak boleh kosong.")
     if total_penjualan <= 0:
         raise ValueError("Kolom Total_Penjualan harus lebih besar dari 0.")
 
+    tgl = pd.Timestamp(year=tahun_int, month=bulan_int, day=1)
     return {
         "Periode": tgl,
-        "Tahun": int(tgl.year),
-        "Bulan": int(tgl.month),
+        "Tahun": tahun_int,
+        "Bulan": bulan_int,
         "Wilayah": wilayah_bersih,
         "Total_Penjualan": float(total_penjualan),
-        "Nama_Bulan": NAMA_BULAN[int(tgl.month)],
+        "Nama_Bulan": NAMA_BULAN[bulan_int],
     }
 
 
@@ -179,14 +209,14 @@ def export_excel_bytes(hasil: pd.DataFrame, si_tabel: pd.DataFrame, future_df: p
         ]
     )
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        data_sistem = hasil[["Periode", "Tahun", "Bulan", "Wilayah", "Total_Penjualan"]].rename(
-            columns={"Periode": "Tanggal"}
-        )
+        data_sistem = hasil[["Tahun", "Bulan", "Wilayah", "Total_Penjualan"]]
         data_sistem.to_excel(writer, sheet_name="Data_Bulanan", index=False)
-        hasil.to_excel(writer, sheet_name="Perhitungan", index=False)
+        hasil_export = hasil.drop(columns=["Periode"], errors="ignore")
+        hasil_export.to_excel(writer, sheet_name="Perhitungan", index=False)
         si_tabel[["Bulan", "Nama_Bulan", "Rata2_Rasio", "Rasio", "SI"]].to_excel(
             writer, sheet_name="Indeks_Musiman", index=False
         )
-        future_df.to_excel(writer, sheet_name="Proyeksi", index=False)
+        proyeksi_export = future_df[["Tahun", "Bulan", "Nama_Bulan", "X", "CMAT", "SI", "Proyeksi"]]
+        proyeksi_export.to_excel(writer, sheet_name="Proyeksi", index=False)
         metrik_df.to_excel(writer, sheet_name="Ringkasan_Metrik", index=False)
     return output.getvalue()
