@@ -20,11 +20,42 @@ st.caption("Sumber: Bank Indonesia, Survei Penjualan Eceran (IPR, rebase 2010=10
 
 if "added_rows" not in st.session_state:
     st.session_state["added_rows"] = []
+if "active_dataset_id" not in st.session_state:
+    st.session_state["active_dataset_id"] = "DEFAULT"
+
+# Menu Tambah Dataset di sidebar
+st.sidebar.header("Tambah Dataset")
+uploaded_dataset = st.sidebar.file_uploader(
+    "Upload Dataset Baru (.xlsx / .csv)",
+    type=["xlsx", "csv"],
+    help="Dataset baru harus memiliki kolom Tanggal/Periode dan Total_Penjualan (minimal 24 bulan agar seluruh 12 indeks musiman terbentuk).",
+)
+
+if uploaded_dataset is not None:
+    dataset_id = f"{uploaded_dataset.name}_{uploaded_dataset.size}"
+    file_source = uploaded_dataset
+    file_name = uploaded_dataset.name
+    using_default = False
+    st.sidebar.caption(f"Dataset aktif: **{uploaded_dataset.name}**")
+else:
+    dataset_id = "DEFAULT"
+    file_source = DEFAULT_DATA_PATH
+    file_name = DEFAULT_DATA_PATH.name
+    using_default = True
+    st.sidebar.caption(f"Dataset aktif: **{DEFAULT_DATA_PATH.name}** (Bawaan)")
+
+if st.session_state["active_dataset_id"] != dataset_id:
+    st.session_state["active_dataset_id"] = dataset_id
+    st.session_state["added_rows"] = []
+
+st.sidebar.divider()
 
 # Sidebar kontrol pengaturan model & pengelolaan input tambahan
 st.sidebar.header("Pengaturan")
 include_mei = st.sidebar.checkbox(
-    "Sertakan Mei 2026 (angka prakiraan BI *)", value=True
+    "Sertakan Mei 2026 (angka prakiraan BI *)",
+    value=True,
+    disabled=not using_default,
 )
 horizon = st.sidebar.slider(
     "Horizon Proyeksi (bulan ke depan)", min_value=1, max_value=12, value=7
@@ -47,7 +78,8 @@ with col_sb2:
 
 # Muat data sistem dasar lalu tambahkan input user di baris paling bawah
 try:
-    df_sistem = load_data(DEFAULT_DATA_PATH, include_forecast_mei=include_mei)
+    apply_mei_filter = include_mei if using_default else True
+    df_sistem = load_data(file_source, include_forecast_mei=apply_mei_filter, file_name=file_name)
     for row in st.session_state["added_rows"]:
         periode_row = pd.to_datetime(row["Periode"])
         if (df_sistem["Periode"] == periode_row).any():
@@ -69,8 +101,9 @@ if "last_added_msg" in st.session_state:
     st.success(st.session_state.pop("last_added_msg"))
 
 default_next_date = (df_sistem["Periode"].max() + pd.DateOffset(months=1)).date()
+default_wilayah = str(df_sistem["Wilayah"].iloc[-1]) if "Wilayah" in df_sistem.columns else "Surabaya"
 default_penjualan = float(df_sistem["Total_Penjualan"].iloc[-1])
-form_suffix = f"{jml_tambahan}_{include_mei}"
+form_suffix = f"{dataset_id}_{jml_tambahan}_{apply_mei_filter}"
 
 with st.form("form_tambah_data"):
     col_tgl, col_wil, col_jual, col_btn = st.columns([2, 2, 2, 1.5])
@@ -83,7 +116,7 @@ with st.form("form_tambah_data"):
     with col_wil:
         input_wilayah = st.text_input(
             "Wilayah",
-            value="Surabaya",
+            value=default_wilayah,
             key=f"wil_{form_suffix}",
         )
     with col_jual:

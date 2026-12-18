@@ -18,25 +18,35 @@ NAMA_BULAN = {
 }
 
 
-def load_data(file_source, include_forecast_mei: bool = True) -> pd.DataFrame:
-    """Membaca data bulanan mentah (mendukung kolom 'Tanggal' maupun 'Periode')."""
+def load_data(file_source, include_forecast_mei: bool = True, file_name: str | None = None) -> pd.DataFrame:
+    """Membaca data bulanan (.xlsx atau .csv) dan menormalisasi kolom Periode, Tahun, Bulan."""
     if hasattr(file_source, "seek"):
         file_source.seek(0)
-    excel = pd.ExcelFile(file_source)
-    sheet_target = "Data_Bulanan" if "Data_Bulanan" in excel.sheet_names else excel.sheet_names[0]
-    df = pd.read_excel(excel, sheet_name=sheet_target)
+
+    detected_name = (file_name or getattr(file_source, "name", "") or str(file_source)).lower()
+    if detected_name.endswith(".csv"):
+        df = pd.read_csv(file_source)
+    else:
+        excel = pd.ExcelFile(file_source)
+        sheet_target = "Data_Bulanan" if "Data_Bulanan" in excel.sheet_names else excel.sheet_names[0]
+        df = pd.read_excel(excel, sheet_name=sheet_target)
 
     df.columns = [str(col).strip() for col in df.columns]
     if "Periode" not in df.columns and "Tanggal" in df.columns:
         df = df.rename(columns={"Tanggal": "Periode"})
 
     if "Periode" not in df.columns:
-        raise ValueError("Kolom 'Tanggal' atau 'Periode' tidak ditemukan di file Excel.")
+        raise ValueError("Kolom 'Tanggal' atau 'Periode' tidak ditemukan di dataset.")
     if "Total_Penjualan" not in df.columns:
-        raise ValueError("Kolom 'Total_Penjualan' tidak ditemukan di file Excel.")
+        raise ValueError("Kolom 'Total_Penjualan' tidak ditemukan di dataset.")
+    if "Wilayah" not in df.columns:
+        df["Wilayah"] = "-"
 
-    df["Periode"] = pd.to_datetime(df["Periode"])
-    df = df.sort_values("Periode").reset_index(drop=True)
+    df["Periode"] = pd.to_datetime(df["Periode"]).dt.to_period("M").dt.to_timestamp()
+    df["Total_Penjualan"] = pd.to_numeric(df["Total_Penjualan"], errors="coerce")
+    df = df.dropna(subset=["Periode", "Total_Penjualan"]).sort_values("Periode").reset_index(drop=True)
+    if df.empty:
+        raise ValueError("Dataset kosong atau tidak memiliki nilai Tanggal dan Total_Penjualan yang valid.")
     df["Tahun"] = df["Periode"].dt.year
     df["Bulan"] = df["Periode"].dt.month
     df["Nama_Bulan"] = df["Bulan"].map(NAMA_BULAN)
