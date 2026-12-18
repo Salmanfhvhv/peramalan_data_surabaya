@@ -1,9 +1,16 @@
 from pathlib import Path
+import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from forecasting import export_excel_bytes, hitung_dekomposisi, load_data
+from forecasting import (
+    buat_baris_data,
+    export_excel_bytes,
+    hitung_dekomposisi,
+    load_data,
+    tambah_baris_ke_bawah,
+)
 
 DEFAULT_DATA_PATH = Path(__file__).parent / "penjualan_surabaya_bulanan.xlsx"
 
@@ -11,11 +18,11 @@ st.set_page_config(page_title="Peramalan Penjualan Surabaya", layout="wide")
 st.title("Dashboard Peramalan Indeks Penjualan Riil (Surabaya)")
 st.caption("Sumber: Bank Indonesia, Survei Penjualan Eceran (IPR, rebase 2010=100)")
 
-# Sidebar kontrol
-st.sidebar.header("Pengaturan")
-uploaded_file = st.sidebar.file_uploader("Upload file Excel (opsional)", type=["xlsx"])
-file_source = uploaded_file if uploaded_file is not None else DEFAULT_DATA_PATH
+if "added_rows" not in st.session_state:
+    st.session_state["added_rows"] = []
 
+# Sidebar kontrol pengaturan model & pengelolaan input tambahan
+st.sidebar.header("Pengaturan")
 include_mei = st.sidebar.checkbox(
     "Sertakan Mei 2026 (angka prakiraan BI *)", value=True
 )
@@ -23,11 +30,99 @@ horizon = st.sidebar.slider(
     "Horizon Proyeksi (bulan ke depan)", min_value=1, max_value=12, value=7
 )
 
+st.sidebar.divider()
+st.sidebar.subheader("Data Tambahan")
+jml_tambahan = len(st.session_state["added_rows"])
+st.sidebar.write(f"Jumlah baris ditambahkan: **{jml_tambahan}**")
+
+col_sb1, col_sb2 = st.sidebar.columns(2)
+with col_sb1:
+    if st.button("Hapus Terakhir", disabled=jml_tambahan == 0, use_container_width=True):
+        st.session_state["added_rows"].pop()
+        st.rerun()
+with col_sb2:
+    if st.button("Reset Awal", disabled=jml_tambahan == 0, use_container_width=True):
+        st.session_state["added_rows"].clear()
+        st.rerun()
+
+# Muat data sistem dasar lalu tambahkan input user di baris paling bawah
 try:
-    df = load_data(file_source, include_forecast_mei=include_mei)
-    hasil, si_tabel, future_df, metrics = hitung_dekomposisi(df, horizon=horizon)
+    df_sistem = load_data(DEFAULT_DATA_PATH, include_forecast_mei=include_mei)
+    for row in st.session_state["added_rows"]:
+        periode_row = pd.to_datetime(row["Periode"])
+        if (df_sistem["Periode"] == periode_row).any():
+            df_sistem = df_sistem[df_sistem["Periode"] != periode_row].reset_index(drop=True)
+        df_sistem = tambah_baris_ke_bawah(df_sistem, row)
 except Exception as exc:
-    st.error(f"Gagal memproses data: {exc}")
+    st.error(f"Gagal memuat data sistem: {exc}")
+    st.stop()
+
+# Form Input Data Baru (Per Kolom)
+st.subheader("Tambah Data Baru (Per Kolom)")
+st.caption(
+    "Masukkan 1 data baru per kolom. Data akan ditempatkan di baris paling bawah "
+    "lalu sistem menghitung ulang dekomposisi & forecast secara otomatis. "
+    "(Kolom Tahun dan Bulan otomatis diambil dari Tanggal)."
+)
+
+if "last_added_msg" in st.session_state:
+    st.success(st.session_state.pop("last_added_msg"))
+
+default_next_date = (df_sistem["Periode"].max() + pd.DateOffset(months=1)).date()
+default_penjualan = float(df_sistem["Total_Penjualan"].iloc[-1])
+form_suffix = f"{jml_tambahan}_{include_mei}"
+
+with st.form("form_tambah_data"):
+    col_tgl, col_wil, col_jual, col_btn = st.columns([2, 2, 2, 1.5])
+    with col_tgl:
+        input_tanggal = st.date_input(
+            "Tanggal",
+            value=default_next_date,
+            key=f"tgl_{form_suffix}",
+        )
+    with col_wil:
+        input_wilayah = st.text_input(
+            "Wilayah",
+            value="Surabaya",
+            key=f"wil_{form_suffix}",
+        )
+    with col_jual:
+        input_penjualan = st.number_input(
+            "Total_Penjualan (IPR)",
+            min_value=0.1,
+            value=default_penjualan,
+            step=0.1,
+            format="%.1f",
+            key=f"jual_{form_suffix}",
+        )
+    with col_btn:
+        st.write("")
+        st.write("")
+        submitted = st.form_submit_button(
+            "Tambah & Hitung Ulang",
+            use_container_width=True,
+            type="primary",
+        )
+
+if submitted:
+    try:
+        baris_baru = buat_baris_data(input_tanggal, input_wilayah, input_penjualan)
+        tambah_baris_ke_bawah(df_sistem, baris_baru)
+        st.session_state["added_rows"].append(baris_baru)
+        st.session_state["last_added_msg"] = (
+            f"Data {baris_baru['Periode'].strftime('%Y-%m')} "
+            f"({baris_baru['Wilayah']} = {baris_baru['Total_Penjualan']:.1f}) "
+            "berhasil ditambahkan di baris paling bawah dan forecast telah dihitung ulang."
+        )
+        st.rerun()
+    except ValueError as err:
+        st.error(str(err))
+
+# Hitung dekomposisi ulang sesuai data sistem terkini
+try:
+    hasil, si_tabel, future_df, metrics = hitung_dekomposisi(df_sistem, horizon=horizon)
+except Exception as exc:
+    st.error(f"Gagal menghitung dekomposisi: {exc}")
     st.stop()
 
 # KPI Metrics
@@ -121,10 +216,18 @@ with col_kanan:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
 
-# Tabel Perhitungan Lengkap
-with st.expander(
-    "Lihat Tabel Perhitungan Lengkap (MA, CMA, CMAT, CF, SI, Error)"
-):
+# Tabel Data Sistem & Perhitungan Lengkap
+tab_data, tab_hitung = st.tabs(
+    ["Data Sistem (Data_Bulanan)", "Tabel Perhitungan Dekomposisi Lengkap"]
+)
+with tab_data:
+    tampil_sistem = df_sistem[
+        ["Periode", "Tahun", "Bulan", "Wilayah", "Total_Penjualan"]
+    ].rename(columns={"Periode": "Tanggal"}).copy()
+    tampil_sistem["Tanggal"] = pd.to_datetime(tampil_sistem["Tanggal"]).dt.strftime("%Y-%m-%d")
+    st.dataframe(tampil_sistem, use_container_width=True, hide_index=True)
+
+with tab_hitung:
     tampil_hasil = hasil.copy()
     tampil_hasil["Periode"] = tampil_hasil["Periode"].dt.strftime("%Y-%m")
     st.dataframe(tampil_hasil, use_container_width=True, hide_index=True)

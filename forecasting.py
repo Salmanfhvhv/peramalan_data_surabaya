@@ -47,6 +47,36 @@ def load_data(file_source, include_forecast_mei: bool = True) -> pd.DataFrame:
     return df
 
 
+def buat_baris_data(tanggal, wilayah: str, total_penjualan: float) -> dict:
+    """Membuat 1 baris data baru sesuai kolom Data_Bulanan."""
+    tgl = pd.to_datetime(tanggal).to_period("M").to_timestamp()
+    wilayah_bersih = str(wilayah).strip()
+    if not wilayah_bersih:
+        raise ValueError("Kolom Wilayah tidak boleh kosong.")
+    if total_penjualan <= 0:
+        raise ValueError("Kolom Total_Penjualan harus lebih besar dari 0.")
+
+    return {
+        "Periode": tgl,
+        "Tahun": int(tgl.year),
+        "Bulan": int(tgl.month),
+        "Wilayah": wilayah_bersih,
+        "Total_Penjualan": float(total_penjualan),
+        "Nama_Bulan": NAMA_BULAN[int(tgl.month)],
+    }
+
+
+def tambah_baris_ke_bawah(df: pd.DataFrame, baris_baru: dict) -> pd.DataFrame:
+    """Menambahkan 1 baris data baru di baris paling bawah DataFrame sistem."""
+    periode_baru = pd.to_datetime(baris_baru["Periode"])
+    if (df["Periode"] == periode_baru).any():
+        bulan_str = periode_baru.strftime("%Y-%m")
+        raise ValueError(f"Data untuk periode {bulan_str} sudah ada di sistem.")
+
+    df_baru = pd.DataFrame([baris_baru])
+    return pd.concat([df, df_baru], ignore_index=True)
+
+
 def hitung_dekomposisi(df: pd.DataFrame, horizon: int = 6):
     """Menghitung dekomposisi multiplikatif klasik (Ratio-to-Moving-Average) dan proyeksi."""
     if len(df) < 13:
@@ -139,6 +169,10 @@ def export_excel_bytes(hasil: pd.DataFrame, si_tabel: pd.DataFrame, future_df: p
         ]
     )
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        data_sistem = hasil[["Periode", "Tahun", "Bulan", "Wilayah", "Total_Penjualan"]].rename(
+            columns={"Periode": "Tanggal"}
+        )
+        data_sistem.to_excel(writer, sheet_name="Data_Bulanan", index=False)
         hasil.to_excel(writer, sheet_name="Perhitungan", index=False)
         si_tabel[["Bulan", "Nama_Bulan", "Rata2_Rasio", "Rasio", "SI"]].to_excel(
             writer, sheet_name="Indeks_Musiman", index=False
